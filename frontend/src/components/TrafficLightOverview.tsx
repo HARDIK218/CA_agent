@@ -6,6 +6,7 @@ import {
   Download,
   ExternalLink,
   FileWarning,
+  MessageSquare,
   PhoneCall,
   RefreshCw,
   Send,
@@ -390,6 +391,14 @@ export function TrafficLightOverview({
                     <TableCell>{renderTrafficBadge(row)}</TableCell>
                     <TableCell>
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {row.source_channel === "whatsapp" && (
+                          <Badge
+                            variant="success"
+                            title={row.provider_message_id || "WhatsApp Webhook"}
+                          >
+                            <MessageSquare className="h-3 w-3" /> via WhatsApp
+                          </Badge>
+                        )}
                         {row.error_codes.length > 0 && (
                           <Badge variant="warning">
                             <FileWarning className="h-3 w-3" />

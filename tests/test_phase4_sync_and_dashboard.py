@@ -377,3 +377,61 @@ async def test_demo_seed_script_idempotent(db_session, memory_storage):
     assert len(reqs) == 4
     statuses = sorted(r.status for r in reqs)
     assert statuses == ["ESCALATED", "NEEDS_REVIEW", "NEEDS_REVIEW", "VERIFIED"]
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_demo_simulator_and_local_pdf_unlock_pipeline(
+    db_session, memory_storage
+):
+    seed_res = await seed_demo_data_async(db_session, memory_storage)
+    client_id = seed_res["client_id"]
+
+    app = create_app(storage_dep=lambda: memory_storage)
+
+    async def override_db():
+        yield db_session
+
+    app.dependency_overrides[get_db] = override_db
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://testserver"
+    ) as ac:
+        samples_resp = await ac.get("/api/demo/samples")
+        assert samples_resp.status_code == 200
+        samples = samples_resp.json()["samples"]
+        assert any(
+            s["filename"] == "01_hdfc_bank_statement_LOCKED_AAACM4412R.pdf"
+            for s in samples
+        )
+
+        # Trigger WhatsApp upload simulation for the PAN-locked HDFC bank statement
+        wa_resp = await ac.post(
+            "/api/demo/whatsapp-upload",
+            data={
+                "client_id": client_id,
+                "filing_period": "2026-04",
+                "sample_filename": "01_hdfc_bank_statement_LOCKED_AAACM4412R.pdf",
+            },
+        )
+        assert wa_resp.status_code == 200
+        wa_data = wa_resp.json()
+        assert wa_data["status"] == "accepted"
+        assert wa_data["provider_message_id"].startswith("wamid.wa_")
+        assert len(wa_data["pipeline_results"]) == 1
+        p_res = wa_data["pipeline_results"][0]
+        assert p_res["is_pdf_unlocked"] is True
+        assert p_res["doc_type"] == "BANK_STATEMENT"
+        assert p_res["status"] == "VERIFIED"
+
+        # Verify summary tags the WhatsApp-ingested row with source_channel == "whatsapp"
+        sum_resp = await ac.get("/api/dashboard/summary")
+        assert sum_resp.status_code == 200
+        wa_rows = [
+            r
+            for r in sum_resp.json()["requests"]
+            if r["id"] == p_res["request_id"]
+        ]
+        assert len(wa_rows) == 1
+        assert wa_rows[0]["source_channel"] == "whatsapp"
+        assert wa_rows[0]["provider_message_id"] == wa_data["provider_message_id"]
+

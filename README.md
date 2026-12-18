@@ -18,7 +18,8 @@ We engineered a **deterministic-first, audit-ready pre-filing automation platfor
 - **Compliance Calendar & Polite Automated Chasing:** Automatically seeds `PENDING` checklists 15 days ahead of each client's `internal_due_date`, sends **one consolidated missing-document message** per client/period on **Day 1, Day 4, and Day 7**, respects **Mon–Sat 09:30–19:30 IST** business hours, switches automatically between WhatsApp 24-hour session messages and approved Meta Templates, and escalates unresolved items on **Day 10** (`ESCALATED`) to stop client messaging and flag for a human phone call.
 - **Zero-LLM Math Guarantee:** LLMs are never permitted to add numbers, check running balances, or validate GST splits. Every calculation executes in pure Python `decimal.Decimal` across **5 deterministic validation layers**.
 - **Draft-Only Accounting Integration:** The system never auto-posts finalized entries into live books. Verified entries export strictly as **Draft / Optional TallyPrime XML vouchers** (`<ISOPTIONAL>Yes</ISOPTIONAL>`) or **Zoho Books `draft` records**, with every voucher narration linked to the archived source PDF (`YYYY-MM_ClientName_DocType.pdf`).
-- **Maker-Checker Cockpit:** A traffic-light React dashboard (**Green** `VERIFIED`/`SYNCED`, **Yellow** `NEEDS_REVIEW`, **Red** `ESCALATED`) where CA reviewers inspect the original PDF side-by-side with exact failing rows, fix values inline, quick-create or assign Tally ledgers, re-run deterministic math checks, and export draft XML in one click.
+- **Maker-Checker Cockpit:** A traffic-light React dashboard (**Green** `VERIFIED`/`SYNCED`, **Yellow** `NEEDS_REVIEW`, **Red** `ESCALATED`) where CA reviewers inspect the original PDF side-by-side with exact failing rows, fix values inline, quick-create or assign Tally ledgers, re-run deterministic math checks, and export draft XML in one click — plus an interactive **WhatsApp Inbound Demo** simulator showing real Meta Cloud API payloads and the 8-node LangGraph execution trace live.
+- **Recorded Walkthrough Video:** See [`demo_walkthrough.mp4`](./demo_walkthrough.mp4) (`36.6s`, `1440×900`) for a live capture covering WhatsApp encrypted PDF ingestion, side-by-side exception correction, TallyPrime Draft XML export, and Tally Ledger Master import.
 
 ---
 
@@ -74,6 +75,7 @@ Built with **React 18 + Vite + TypeScript + Tailwind CSS v4 + `shadcn/ui`**:
 - **Side-by-Side Exception Review:** Embedded PDF `<iframe>` viewer on the left; structured error alerts, highlighted failing rows in an inline editable table, raw JSON editor toggle, **Assign New Vendor Ledger** dropdown, **Quick-Create Ledger** modal, and **Re-Run Math Check & Approve** on the right.
 - **One-Click Draft Sync:** Export **TallyPrime Draft XML** (`YYYY-MM_ClientName_TallyDraft.xml` with `<ISOPTIONAL>Yes</ISOPTIONAL>`, `YYYYMMDD` dates, deterministic `GUID`/`REMOTEID`, XML-escaped party names, and zero-sum ledger lines) or push **Zoho Books** `draft` bills/entries, automatically archiving the source PDF as `YYYY-MM_ClientName_DocType.pdf`.
 - **Tally Master Importer:** Drag-and-drop CSV or Tally Master XML upload syncing `client_ledgers` idempotently.
+- **WhatsApp Inbound Demo (`frontend/src/components/WhatsAppSimulator.tsx`):** Interactive chat simulator wired to `POST /api/demo/whatsapp-upload` (or ready sample files in `demo_samples/`) showing real-time unlocking, 8-node LangGraph trace events, and Meta webhook payloads.
 
 ---
 
@@ -105,10 +107,16 @@ Built with **React 18 + Vite + TypeScript + Tailwind CSS v4 + `shadcn/ui`**:
 │   ├── graph/                          # Compiled 8-node LangGraph StateGraph
 │   ├── routers/dashboard.py            # Maker-Checker & Sync REST APIs
 │   ├── scheduler/                      # Celery Beat + IST quiet-hours & Day 1/4/7/10 loop
-│   └── services/debounce.py            # Redis 60s burst debounce
+│   └── services/
+│       ├── debounce.py                 # Redis 60s burst debounce
+│       └── whatsapp_ingest.py          # Shared webhook download, debounce & pipeline runner
+├── demo_samples/                       # Ready encrypted, valid, GST-error, bundled & blurry samples
+├── demo_walkthrough.mp4                # Recorded end-to-end live UI & pipeline walkthrough (36.6s)
 ├── frontend/                           # React + Vite + TypeScript + Tailwind v4 SPA
-├── scripts/seed_demo_data.py           # Idempotent demo client & traffic-light seeder
-└── tests/                              # 54 pytest unit, scheduler, sync & E2E tests
+├── scripts/
+│   ├── seed_demo_data.py               # Idempotent demo client & traffic-light seeder
+│   └── generate_demo_pdfs.py           # Generates demo_samples/ PDF & blurry PNG fixtures
+└── tests/                              # 55 pytest unit, scheduler, sync & E2E tests
 ```
 
 ---
@@ -151,7 +159,7 @@ Open **http://localhost:5173** in your browser.
 
 ## Verification & Test Coverage
 
-- **Backend Automated Suite:** `.venv/bin/pytest -v` — **54/54 tests passing**, covering:
+- **Backend Automated Suite:** `.venv/bin/pytest -v` — **55/55 tests passing**, covering:
   - Encrypted PDF unlocking (DB Fernet credentials, Indian PAN/DOB/name rules, `ERR_PDF_LOCKED` halt).
   - Indian lakh/crore `Decimal` normalization, `dayfirst=True` dates, `DR/CR` splits, reverse-chronological detection, OD/CC negative `Dr` balances, table stitching, and 3-tier column resolution + alias promotion.
   - 5-layer bank & GST validation (row-level error pinpointing, GSTIN regex, intra-state vs inter-state splits, `Round Off`, RCM/Exempt, `txn_hash` duplicates).

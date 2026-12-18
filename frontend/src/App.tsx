@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
-import { FileSpreadsheet, ShieldCheck, TrafficCone } from "lucide-react";
+import {
+  FileSpreadsheet,
+  MessageSquare,
+  ShieldCheck,
+  TrafficCone,
+} from "lucide-react";
 
 import { ExceptionReviewView } from "@/components/ExceptionReviewView";
 import { TallyMasterImporter } from "@/components/TallyMasterImporter";
 import { TrafficLightOverview } from "@/components/TrafficLightOverview";
+import { WhatsAppSimulator } from "@/components/WhatsAppSimulator";
 import { Alert } from "@/components/ui/alert";
 import { TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
@@ -11,7 +17,7 @@ import {
   fetchDashboardSummary,
 } from "@/lib/api";
 
-type ActiveTab = "overview" | "importer";
+type ActiveTab = "overview" | "whatsapp" | "importer";
 
 export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
@@ -69,6 +75,15 @@ export function App() {
               <TrafficCone className="h-4 w-4" /> Traffic-Light Board
             </TabsTrigger>
             <TabsTrigger
+              active={activeTab === "whatsapp"}
+              onClick={() => {
+                setActiveTab("whatsapp");
+                setReviewRequestId(null);
+              }}
+            >
+              <MessageSquare className="h-4 w-4" /> WhatsApp Inbound Demo
+            </TabsTrigger>
+            <TabsTrigger
               active={activeTab === "importer"}
               onClick={() => {
                 setActiveTab("importer");
@@ -94,6 +109,14 @@ export function App() {
             onBack={() => setReviewRequestId(null)}
             onApproved={() => {
               setReviewRequestId(null);
+              loadSummary();
+            }}
+          />
+        ) : activeTab === "whatsapp" ? (
+          <WhatsAppSimulator
+            clients={summary?.clients || []}
+            onGoToBoard={() => {
+              setActiveTab("overview");
               loadSummary();
             }}
           />

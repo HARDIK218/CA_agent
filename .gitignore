@@ -32,3 +32,5 @@ frontend/.vite/
 # OS & Logs
 .DS_Store
 *.log
+*.mp4
+!demo_walkthrough.mp4

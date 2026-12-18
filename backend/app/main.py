@@ -28,8 +28,22 @@ from backend.app.db.session import get_db
 from backend.app.routers.dashboard import get_dashboard_storage, router as dashboard_router
 from backend.app.services.debounce import (
     BurstDebouncer,
+    InMemoryBurstDebouncer,
     RedisBurstDebouncer,
 )
+from backend.app.services.whatsapp_ingest import (
+    assign_or_create_document_request as _assign_or_create_document_request,
+    current_filing_period as _current_filing_period,
+    extract_whatsapp_media_specs as _extract_whatsapp_media_specs,
+    extract_whatsapp_messages as _extract_whatsapp_messages,
+    find_client_by_whatsapp as _find_client_by_whatsapp,
+    infer_extension as _infer_extension,
+    process_whatsapp_payload,
+    register_webhook_event as _register_webhook_event,
+)
+
+
+_IN_MEMORY_DEBOUNCER = InMemoryBurstDebouncer(ttl_seconds=60)
 
 
 class MediaDownloader(ABC):
@@ -194,6 +208,8 @@ def get_storage() -> StorageBackend:
 
 
 def get_debouncer() -> BurstDebouncer:
+    if get_settings().in_process_pipeline:
+        return _IN_MEMORY_DEBOUNCER
     return RedisBurstDebouncer()
 
 
@@ -330,108 +346,19 @@ def create_app(
                 )
 
         payload = json.loads(raw_body.decode("utf-8"))
-        messages = _extract_whatsapp_messages(payload)
-        if not messages:
-            return {"status": "ignored_no_messages", "dispatched": []}
-
-        dispatched_items: list[dict[str, Any]] = []
-        duplicate_ids: list[str] = []
-
-        for msg in messages:
-            provider_msg_id = str(msg.get("id") or msg.get("provider_message_id") or "").strip()
-            if not provider_msg_id:
-                continue
-
-            is_new = await _register_webhook_event(db, provider_msg_id, "whatsapp")
-            if not is_new:
-                duplicate_ids.append(provider_msg_id)
-                continue
-
-            sender_phone = str(msg.get("from") or "")
-            client = await _find_client_by_whatsapp(db, sender_phone)
-            if client is None:
-                await db.commit()
-                continue
-
-            # Update last_inbound_message_at for 24h Meta Cloud API rule
-            client.last_inbound_message_at = datetime.now(timezone.utc)
-            filing_period = str(msg.get("filing_period") or _current_filing_period())
-
-            media_specs = _extract_whatsapp_media_specs(msg)
-            for media in media_specs:
-                if media.get("content_base64"):
-                    raw_bytes = base64.b64decode(media["content_base64"])
-                    mime_type = media.get("mime_type") or "application/pdf"
-                else:
-                    raw_bytes, mime_type = await downloader.download_whatsapp_media(
-                        media_id=media.get("id"),
-                        media_url=media.get("url"),
-                    )
-
-                filename = media.get("filename")
-                ext = _infer_extension(filename, mime_type)
-                s3_key = f"raw/{client.id}/{filing_period}/{uuid.uuid4()}.{ext}"
-                s3_uri = await storage.put_bytes(
-                    s3_key, raw_bytes, content_type=mime_type
-                )
-
-                doc_req = await _assign_or_create_document_request(
-                    db,
-                    client=client,
-                    filing_period=filing_period,
-                    s3_uri=s3_uri,
-                )
-
-                debounce_item = {
-                    "request_id": str(doc_req.id),
-                    "s3_uri": s3_uri,
-                    "filename": filename or f"{doc_req.id}.{ext}",
-                    "provider_message_id": provider_msg_id,
-                }
-                bucket_count = await debouncer.push(str(client.id), debounce_item)
-                _schedule_debounce(str(client.id), settings.debounce_ttl_seconds)
-
-                dispatch_payload = {
-                    "request_id": str(doc_req.id),
-                    "client_id": str(client.id),
-                    "raw_file_uri": s3_uri,
-                    "filing_period": filing_period,
-                    "doc_type": doc_req.doc_type,
-                }
-                _dispatch_pipeline(dispatch_payload)
-                dispatched_items.append(
-                    {
-                        **dispatch_payload,
-                        "debounce_count": bucket_count,
-                    }
-                )
-
-            db.add(
-                AuditLog(
-                    request_id=None,
-                    action="WEBHOOK_WHATSAPP_INGESTED",
-                    actor="webhook_whatsapp",
-                    details={
-                        "provider_message_id": provider_msg_id,
-                        "client_id": str(client.id),
-                        "files": len(media_specs),
-                    },
-                )
-            )
-            await db.commit()
-
-        if duplicate_ids and not dispatched_items:
-            return {
-                "status": "duplicate_ignored",
-                "duplicate_message_ids": duplicate_ids,
-                "dispatched": [],
-            }
-
-        return {
-            "status": "accepted",
-            "duplicate_message_ids": duplicate_ids,
-            "dispatched": dispatched_items,
-        }
+        run_inline = (
+            live_settings.in_process_pipeline and pipeline_dispatcher is None
+        )
+        return await process_whatsapp_payload(
+            payload=payload,
+            db=db,
+            storage=storage,
+            debouncer=debouncer,
+            downloader=downloader,
+            pipeline_dispatcher=_dispatch_pipeline,
+            debounce_scheduler=None if run_inline else _schedule_debounce,
+            run_in_process=run_inline,
+        )
 
     @app.post("/webhooks/email", tags=["webhooks"])
     async def ingest_email_webhook(

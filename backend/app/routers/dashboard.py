@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import base64
 import csv
 import io
 import json
+from pathlib import Path
 from typing import Any, Literal, Optional
 import uuid
 import xml.etree.ElementTree as ET
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -43,6 +45,12 @@ from backend.app.graph.node_map_ledgers import map_ledgers_node
 from backend.app.graph.node_normalize import promote_column_aliases_verified
 from backend.app.graph.node_route import to_json_safe
 from backend.app.graph.node_validate_math import compute_txn_hash, validate_document_math
+from backend.app.services.debounce import InMemoryBurstDebouncer
+from backend.app.services.whatsapp_ingest import process_whatsapp_payload
+
+
+SAMPLES_DIR = Path(__file__).resolve().parents[3] / "demo_samples"
+_DEMO_DEBOUNCER = InMemoryBurstDebouncer(ttl_seconds=60)
 
 
 router = APIRouter(prefix="/api", tags=["dashboard"])
@@ -182,9 +190,12 @@ async def get_dashboard_summary(
 
     requests = (await db.execute(req_stmt)).scalars().all()
 
-    # Check which requests have is_new_vendor transactions
+    # Check which requests have is_new_vendor transactions or WhatsApp/Email provenance
     req_ids = [r.id for r in requests]
+    parent_ids = [r.parent_request_id for r in requests if r.parent_request_id is not None]
+    lookup_ids = list({*req_ids, *parent_ids})
     new_vendor_req_ids: set[uuid.UUID] = set()
+    channel_by_req_id: dict[uuid.UUID, tuple[str, Optional[str]]] = {}
     if req_ids:
         nv_rows = (
             await db.execute(
@@ -195,6 +206,21 @@ async def get_dashboard_summary(
             )
         ).all()
         new_vendor_req_ids = {row[0] for row in nv_rows}
+
+    if lookup_ids:
+        audit_rows = (
+            await db.execute(
+                select(AuditLog).where(
+                    AuditLog.request_id.in_(lookup_ids),
+                    AuditLog.action.in_(["WEBHOOK_WHATSAPP_INGESTED", "WEBHOOK_EMAIL_INGESTED"]),
+                )
+            )
+        ).scalars().all()
+        for al in audit_rows:
+            if al.request_id:
+                ch = "whatsapp" if al.action == "WEBHOOK_WHATSAPP_INGESTED" else "email"
+                msg_id = (al.details or {}).get("provider_message_id")
+                channel_by_req_id[al.request_id] = (ch, msg_id)
 
     statuses = [
         RequestStatus.PENDING.value,
@@ -227,6 +253,13 @@ async def get_dashboard_summary(
             per_client_counts[req.client_id][st] += 1
 
         c_obj = client_map.get(req.client_id)
+        ch_info = channel_by_req_id.get(req.id) or (
+            channel_by_req_id.get(req.parent_request_id)
+            if req.parent_request_id
+            else None
+        )
+        source_channel = ch_info[0] if ch_info else "manual"
+        provider_msg_id = ch_info[1] if ch_info else None
         request_rows.append(
             {
                 "id": str(req.id),
@@ -241,6 +274,8 @@ async def get_dashboard_summary(
                 "error_codes": req.error_codes or [],
                 "archived_file_url": req.archived_file_url,
                 "has_new_vendor": req.id in new_vendor_req_ids,
+                "source_channel": source_channel,
+                "provider_message_id": provider_msg_id,
                 "updated_at": req.updated_at.isoformat() if req.updated_at else None,
             }
         )
@@ -834,4 +869,154 @@ async def import_client_ledgers(
             }
             for l in all_ledgers
         ],
+    }
+
+
+SAMPLE_DESCRIPTIONS: dict[str, dict[str, str]] = {
+    "01_hdfc_bank_statement_LOCKED_AAACM4412R.pdf": {
+        "title": "Encrypted HDFC Bank Statement (PAN-Locked)",
+        "highlight": "AES-256 locked with AAACM4412R -> Node 1 auto-unlocks via PAN rule & verifies all 3 rows",
+    },
+    "02_apex_steel_gst_invoice_VALID.pdf": {
+        "title": "Valid Intra-State GST Purchase Invoice",
+        "highlight": "Apex Steel Suppliers -> matches Client Ledger + CGST/SGST -> VERIFIED",
+    },
+    "03_sharma_sons_gst_error_AND_new_vendor.pdf": {
+        "title": "GST State-Code Error + Unseen Vendor Invoice",
+        "highlight": "Charges IGST on 27->27 intra-state + new vendor -> routed to NEEDS_REVIEW",
+    },
+    "04_bundled_two_tax_invoices.pdf": {
+        "title": "Bundled 2-Bill Multi-Invoice PDF",
+        "highlight": "Node 3 splits 2 pages into 2 child requests (1 VERIFIED + 1 New Vendor NEEDS_REVIEW)",
+    },
+    "05_blurry_receipt_scan.png": {
+        "title": "Blurry Receipt Photo",
+        "highlight": "Node 2 Laplacian blur check rejects scan immediately with ERR_UNREADABLE_SCAN",
+    },
+}
+
+
+@router.get("/demo/samples")
+async def list_demo_samples() -> dict[str, Any]:
+    if not SAMPLES_DIR.exists():
+        return {"samples": []}
+    items: list[dict[str, Any]] = []
+    for f in sorted(SAMPLES_DIR.iterdir()):
+        if not f.is_file():
+            continue
+        meta = SAMPLE_DESCRIPTIONS.get(f.name, {})
+        items.append(
+            {
+                "filename": f.name,
+                "size_bytes": f.stat().st_size,
+                "title": meta.get("title", f.name),
+                "highlight": meta.get("highlight", "Sample document"),
+                "download_url": f"/api/demo/samples/{f.name}",
+            }
+        )
+    return {"samples": items}
+
+
+@router.get("/demo/samples/{filename}")
+async def download_demo_sample(filename: str) -> Response:
+    if not SAMPLES_DIR.exists():
+        raise HTTPException(status_code=404, detail="Demo samples directory not found")
+    target = (SAMPLES_DIR / filename).resolve()
+    if not str(target).startswith(str(SAMPLES_DIR.resolve())) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Sample file not found")
+    ext = target.suffix.lower()
+    media_type = "image/png" if ext == ".png" else "application/pdf"
+    return Response(
+        content=target.read_bytes(),
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{target.name}"'},
+    )
+
+
+@router.post("/demo/whatsapp-upload")
+async def simulate_whatsapp_upload(
+    client_id: uuid.UUID = Form(...),
+    filing_period: str = Form("2026-04"),
+    sample_filename: Optional[str] = Form(default=None),
+    file: Optional[UploadFile] = File(default=None),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageBackend = Depends(get_dashboard_storage),
+) -> dict[str, Any]:
+    client = await db.get(Client, client_id)
+    if client is None:
+        raise HTTPException(status_code=404, detail="Client not found")
+
+    if file is not None:
+        raw_bytes = await file.read()
+        filename = file.filename or "whatsapp_upload.pdf"
+        mime_type = file.content_type or (
+            "image/png" if filename.lower().endswith(".png") else "application/pdf"
+        )
+    elif sample_filename:
+        target = (SAMPLES_DIR / sample_filename).resolve()
+        if not str(target).startswith(str(SAMPLES_DIR.resolve())) or not target.is_file():
+            raise HTTPException(status_code=404, detail="Sample file not found")
+        raw_bytes = target.read_bytes()
+        filename = target.name
+        mime_type = "image/png" if filename.lower().endswith(".png") else "application/pdf"
+    else:
+        raise HTTPException(status_code=400, detail="Provide either a file upload or sample_filename")
+
+    sender_phone = client.whatsapp_number or "+919820011223"
+    if not client.whatsapp_number:
+        client.whatsapp_number = sender_phone
+        await db.flush()
+
+    wamid = f"wamid.wa_{uuid.uuid4().hex[:14]}"
+    media_kind = "image" if mime_type.startswith("image/") else "document"
+    encoded_b64 = base64.b64encode(raw_bytes).decode("ascii")
+
+    meta_payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "messages": [
+                                {
+                                    "id": wamid,
+                                    "from": sender_phone.lstrip("+").replace(" ", ""),
+                                    "filing_period": filing_period,
+                                    "type": media_kind,
+                                    media_kind: {
+                                        "id": f"media_{uuid.uuid4().hex[:8]}",
+                                        "mime_type": mime_type,
+                                        "filename": filename,
+                                        "content_base64": encoded_b64,
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ],
+    }
+
+    ingest_res = await process_whatsapp_payload(
+        payload=meta_payload,
+        db=db,
+        storage=storage,
+        debouncer=_DEMO_DEBOUNCER,
+        downloader=None,
+        run_in_process=True,
+    )
+
+    # Return a clean redacted webhook preview (without dumping huge base64 string)
+    preview_payload = json.loads(json.dumps(meta_payload))
+    preview_media = preview_payload["entry"][0]["changes"][0]["value"]["messages"][0][media_kind]
+    preview_media["content_base64"] = f"<{len(raw_bytes)} bytes base64>"
+
+    return {
+        "provider_message_id": wamid,
+        "from_phone": sender_phone,
+        "filename": filename,
+        "webhook_payload": preview_payload,
+        **ingest_res,
     }
